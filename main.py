@@ -11,6 +11,8 @@ on the 24-hour race window, dev-window net PnL above $0 to qualify).
     signal earns its round-trip cost on its own; the core simply rides
     the drift instead of churning on noise. This dev window drifts
     +287 bps over 24 hours, and the core is what banks most of it.
+    A one-time check after entry tops the core up if the first buy
+    only partly filled, so the race never runs underweight by accident.
   - Swing grid: the remaining cash plus the proceeds of grid sells trade
     $400 slices on a wide 120 bps price grid. The grid level is the
     close of the last grid trade. A close 120 bps above the level sells
@@ -67,6 +69,11 @@ entered = False
 sold = 0
 bought = 0
 fills_seen = 0
+# Notional (quote units) the core buy was sent for, and whether the
+# one-time landing check has run. If the first buy only partly fills,
+# the check tops the core up once toward the target.
+core_target = 0
+core_checked = False
 
 
 def slice_qty(state, close):
@@ -79,7 +86,7 @@ def slice_qty(state, close):
 
 
 def on_batch(state, batch):
-    global level, entered, sold, bought, fills_seen
+    global level, entered, sold, bought, fills_seen, core_target, core_checked
     for fill in batch.get("fills", []):
         if fill.get("status") == "filled" and fill.get("symbol") == SYMBOL:
             fills_seen += 1
@@ -101,13 +108,28 @@ def on_batch(state, batch):
             # The first send fills at the next bar's open; if it were ever
             # rejected, this resends it instead of leaving the bot in cash.
             level = close
+            core_target = state.cash * CORE_PCT // 100
             return [{"side": "buy", "symbol": SYMBOL,
-                     "notional_quote_units": state.cash * CORE_PCT // 100,
+                     "notional_quote_units": core_target,
                      "max_slippage_bps": MAX_SLIPPAGE_BPS}]
         entered = True
     if level is None:
         level = close
         return []
+
+    if not core_checked:
+        # One-time check that the core actually landed. If the first buy
+        # only partly filled, the position is worth far less than the
+        # notional sent; top it up once toward the target instead of
+        # running the race underweight. On a normal full fill this never
+        # fires: the position is worth about core_target at entry.
+        core_checked = True
+        if core_target > 0 and state.cash > 0:
+            core_value = qty * close // 10**7
+            if 0 < core_value < core_target * 80 // 100:
+                return [{"side": "buy", "symbol": SYMBOL,
+                         "notional_quote_units": min(core_target - core_value, state.cash),
+                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
 
     order = None
     if close >= level * (10000 + GRID_BPS) // 10000 and sold < MAX_OUT and qty > 0:
